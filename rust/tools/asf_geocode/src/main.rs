@@ -6,8 +6,10 @@ use asf_raster::ResampleMethod;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum ProjectionArg {
+    Auto,
     Latlon,
     Utm,
+    PolarStereographic,
 }
 
 #[derive(Debug, Parser)]
@@ -40,11 +42,13 @@ fn main() -> Result<()> {
     let cli = Cli::parse();
 
     let projection = match cli.projection {
+        ProjectionArg::Auto => Projection::Auto,
         ProjectionArg::Latlon => Projection::LatLon,
         ProjectionArg::Utm => Projection::Utm {
             zone: cli.zone,
             north: !cli.south,
         },
+        ProjectionArg::PolarStereographic => Projection::PolarStereographic,
     };
 
     let options = GeocodeOptions {

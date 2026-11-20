@@ -526,8 +526,34 @@ where
         .write_tag(Tag::Unknown(34735), &geo_key_directory[..])
         .map_err(tiff_error)?;
 
+    if let Some(geo_double_params) = geo_double_params(georeferencing) {
+        encoder
+            .write_tag(Tag::Unknown(34736), &geo_double_params[..])
+            .map_err(tiff_error)?;
+    }
+
     Ok(())
 }
+
+fn geo_double_params(georeferencing: &GeoreferencingMetadata) -> Option<Vec<f64>> {
+    match &georeferencing.projection {
+        ProjectionMetadata::Utm { .. } => None,
+        ProjectionMetadata::PolarStereographic {
+            central_meridian,
+            latitude_of_origin,
+            false_easting,
+            false_northing,
+            ..
+        } => Some(vec![
+            central_meridian.get(),
+            latitude_of_origin.get(),
+            false_easting.get(),
+            false_northing.get(),
+            1.0,
+        ]),
+    }
+}
+
 
 fn geo_key_directory(georeferencing: &GeoreferencingMetadata) -> Result<Vec<u16>> {
     match &georeferencing.projection {
@@ -550,6 +576,39 @@ fn geo_key_directory(georeferencing: &GeoreferencingMetadata) -> Result<Vec<u16>
                 2048, 0, 1, 4326,
                 // ProjectedCSTypeGeoKey = EPSG projected CRS, e.g. 32606
                 3072, 0, 1, epsg,
+            ])
+        }
+        ProjectionMetadata::PolarStereographic { .. } => {
+            // User-defined projected CRS using WGS84 geographic coordinates and
+            // Polar Stereographic projection parameters stored in GeoDoubleParamsTag.
+            //
+            // GeoKey IDs used here:
+            // 1024 GTModelTypeGeoKey
+            // 1025 GTRasterTypeGeoKey
+            // 2048 GeographicTypeGeoKey
+            // 3072 ProjectedCSTypeGeoKey
+            // 3074 ProjectionGeoKey
+            // 3075 ProjCoordTransGeoKey
+            // 3076 ProjLinearUnitsGeoKey
+            // 3080 ProjNatOriginLongGeoKey
+            // 3081 ProjNatOriginLatGeoKey
+            // 3082 ProjFalseEastingGeoKey
+            // 3083 ProjFalseNorthingGeoKey
+            // 3092 ProjScaleAtNatOriginGeoKey
+            Ok(vec![
+                1, 1, 0, 12,
+                1024, 0, 1, 1,
+                1025, 0, 1, 1,
+                2048, 0, 1, 4326,
+                3072, 0, 1, 32767,
+                3074, 0, 1, 32767,
+                3075, 0, 1, 15,
+                3076, 0, 1, 9001,
+                3080, 34736, 1, 0,
+                3081, 34736, 1, 1,
+                3082, 34736, 1, 2,
+                3083, 34736, 1, 3,
+                3092, 34736, 1, 4,
             ])
         }
     }

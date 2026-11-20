@@ -72,6 +72,27 @@ pub enum ProjectionMetadata {
         hemisphere: Hemisphere,
         epsg: Option<u16>,
     },
+    PolarStereographic {
+        hemisphere: Hemisphere,
+        standard_parallel: OrderedF64,
+        central_meridian: OrderedF64,
+        latitude_of_origin: OrderedF64,
+        false_easting: OrderedF64,
+        false_northing: OrderedF64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderedF64(u64);
+
+impl OrderedF64 {
+    pub fn new(value: f64) -> Self {
+        Self(value.to_bits())
+    }
+
+    pub fn get(self) -> f64 {
+        f64::from_bits(self.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +191,11 @@ pub fn read_metadata(base_name: impl AsRef<Path>) -> Result<Metadata> {
     let mut georeferencing_utm_zone = None;
     let mut georeferencing_hemisphere = None;
     let mut georeferencing_epsg = None;
+    let mut georeferencing_standard_parallel = None;
+    let mut georeferencing_central_meridian = None;
+    let mut georeferencing_latitude_of_origin = None;
+    let mut georeferencing_false_easting = None;
+    let mut georeferencing_false_northing = None;
     let mut georeferencing_pixel_size_x = None;
     let mut georeferencing_pixel_size_y = None;
     let mut georeferencing_origin_x = None;
@@ -293,6 +319,11 @@ pub fn read_metadata(base_name: impl AsRef<Path>) -> Result<Metadata> {
                 "utm_zone" => georeferencing_utm_zone = Some(parse_u8_field(key, value)?),
                 "hemisphere" => georeferencing_hemisphere = Some(parse_hemisphere_field(value)?),
                 "epsg" => georeferencing_epsg = Some(parse_u16_field(key, value)?),
+                "standard_parallel" => georeferencing_standard_parallel = Some(parse_f64_field(key, value)?),
+                "central_meridian" => georeferencing_central_meridian = Some(parse_f64_field(key, value)?),
+                "latitude_of_origin" => georeferencing_latitude_of_origin = Some(parse_f64_field(key, value)?),
+                "false_easting" => georeferencing_false_easting = Some(parse_f64_field(key, value)?),
+                "false_northing" => georeferencing_false_northing = Some(parse_f64_field(key, value)?),
                 "pixel_size_x" => georeferencing_pixel_size_x = Some(parse_f64_field(key, value)?),
                 "pixel_size_y" => georeferencing_pixel_size_y = Some(parse_f64_field(key, value)?),
                 "origin_x" => georeferencing_origin_x = Some(parse_f64_field(key, value)?),
@@ -374,42 +405,66 @@ pub fn read_metadata(base_name: impl AsRef<Path>) -> Result<Metadata> {
             let origin_x = require_field("georeferencing.origin_x", georeferencing_origin_x)?;
             let origin_y = require_field("georeferencing.origin_y", georeferencing_origin_y)?;
 
-            let affine = match (
+            let affine = parse_affine_transform(
                 georeferencing_affine_origin_x,
                 georeferencing_affine_pixel_x,
                 georeferencing_affine_line_x,
                 georeferencing_affine_origin_y,
                 georeferencing_affine_pixel_y,
                 georeferencing_affine_line_y,
-            ) {
-                (
-                    Some(origin_x),
-                    Some(pixel_x),
-                    Some(line_x),
-                    Some(origin_y),
-                    Some(pixel_y),
-                    Some(line_y),
-                ) => Some(AffineTransform {
-                    origin_x,
-                    pixel_x,
-                    line_x,
-                    origin_y,
-                    pixel_y,
-                    line_y,
-                }),
-                (None, None, None, None, None, None) => None,
-                _ => {
-                    return Err(Error::Metadata(
-                        "Incomplete georeferencing affine transform fields".to_string(),
-                    ));
-                }
-            };
+            )?;
 
             Some(GeoreferencingMetadata {
                 projection: ProjectionMetadata::Utm {
                     zone,
                     hemisphere,
                     epsg: georeferencing_epsg,
+                },
+                pixel_size_x,
+                pixel_size_y,
+                origin_x,
+                origin_y,
+                affine,
+            })
+        }
+        Some("polar_stereographic") => {
+            let hemisphere = require_field("georeferencing.hemisphere", georeferencing_hemisphere)?;
+            let standard_parallel = require_field(
+                "georeferencing.standard_parallel",
+                georeferencing_standard_parallel,
+            )?;
+            let central_meridian = require_field(
+                "georeferencing.central_meridian",
+                georeferencing_central_meridian,
+            )?;
+            let latitude_of_origin = require_field(
+                "georeferencing.latitude_of_origin",
+                georeferencing_latitude_of_origin,
+            )?;
+            let false_easting = georeferencing_false_easting.unwrap_or(0.0);
+            let false_northing = georeferencing_false_northing.unwrap_or(0.0);
+            let pixel_size_x = require_field("georeferencing.pixel_size_x", georeferencing_pixel_size_x)?;
+            let pixel_size_y = require_field("georeferencing.pixel_size_y", georeferencing_pixel_size_y)?;
+            let origin_x = require_field("georeferencing.origin_x", georeferencing_origin_x)?;
+            let origin_y = require_field("georeferencing.origin_y", georeferencing_origin_y)?;
+
+            let affine = parse_affine_transform(
+                georeferencing_affine_origin_x,
+                georeferencing_affine_pixel_x,
+                georeferencing_affine_line_x,
+                georeferencing_affine_origin_y,
+                georeferencing_affine_pixel_y,
+                georeferencing_affine_line_y,
+            )?;
+
+            Some(GeoreferencingMetadata {
+                projection: ProjectionMetadata::PolarStereographic {
+                    hemisphere,
+                    standard_parallel: OrderedF64::new(standard_parallel),
+                    central_meridian: OrderedF64::new(central_meridian),
+                    latitude_of_origin: OrderedF64::new(latitude_of_origin),
+                    false_easting: OrderedF64::new(false_easting),
+                    false_northing: OrderedF64::new(false_northing),
                 },
                 pixel_size_x,
                 pixel_size_y,
@@ -544,12 +599,28 @@ pub fn write_metadata(base_name: impl AsRef<Path>, metadata: &Metadata) -> Resul
                     writeln!(text, "    epsg: {}", epsg).unwrap();
                 }
             }
+            ProjectionMetadata::PolarStereographic {
+                hemisphere,
+                standard_parallel,
+                central_meridian,
+                latitude_of_origin,
+                false_easting,
+                false_northing,
+            } => {
+                writeln!(text, "    projection: \"polar_stereographic\"").unwrap();
+                writeln!(
+                    text,
+                    "    hemisphere: \"{}\"",
+                    hemisphere.as_meta_str()
+                )
+                .unwrap();
+                writeln!(text, "    standard_parallel: {}", standard_parallel.get()).unwrap();
+                writeln!(text, "    central_meridian: {}", central_meridian.get()).unwrap();
+                writeln!(text, "    latitude_of_origin: {}", latitude_of_origin.get()).unwrap();
+                writeln!(text, "    false_easting: {}", false_easting.get()).unwrap();
+                writeln!(text, "    false_northing: {}", false_northing.get()).unwrap();
+            }
         }
-
-        writeln!(text, "    pixel_size_x: {}", georeferencing.pixel_size_x).unwrap();
-        writeln!(text, "    pixel_size_y: {}", georeferencing.pixel_size_y).unwrap();
-        writeln!(text, "    origin_x: {}", georeferencing.origin_x).unwrap();
-        writeln!(text, "    origin_y: {}", georeferencing.origin_y).unwrap();
 
         writeln!(text, "    pixel_size_x: {}", georeferencing.pixel_size_x).unwrap();
         writeln!(text, "    pixel_size_y: {}", georeferencing.pixel_size_y).unwrap();
@@ -573,6 +644,37 @@ pub fn write_metadata(base_name: impl AsRef<Path>, metadata: &Metadata) -> Resul
     fs::write(path, text)?;
 
     Ok(())
+}
+
+fn parse_affine_transform(
+    origin_x: Option<f64>,
+    pixel_x: Option<f64>,
+    line_x: Option<f64>,
+    origin_y: Option<f64>,
+    pixel_y: Option<f64>,
+    line_y: Option<f64>,
+) -> Result<Option<AffineTransform>> {
+    match (origin_x, pixel_x, line_x, origin_y, pixel_y, line_y) {
+        (
+            Some(origin_x),
+            Some(pixel_x),
+            Some(line_x),
+            Some(origin_y),
+            Some(pixel_y),
+            Some(line_y),
+        ) => Ok(Some(AffineTransform {
+            origin_x,
+            pixel_x,
+            line_x,
+            origin_y,
+            pixel_y,
+            line_y,
+        })),
+        (None, None, None, None, None, None) => Ok(None),
+        _ => Err(Error::Metadata(
+            "Incomplete georeferencing affine transform fields".to_string(),
+        )),
+    }
 }
 
 fn parse_usize_field(field_name: &str, value: &str) -> Result<usize> {

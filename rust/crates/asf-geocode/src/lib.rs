@@ -3,7 +3,7 @@ use std::fs;
 use asf_core::{path::image_path, Error, Result};
 use asf_meta::{
     AffineTransform, DataType, GeolocationGridPoint, GeoreferencingMetadata, Hemisphere,
-    ProjectionMetadata, SourceGeolocationMetadata,
+    OrderedF64, ProjectionMetadata, SourceGeolocationMetadata,
 };
 use asf_raster::{create_raster, open_raster, read_f32_band, write_f32_band, ResampleMethod};
 
@@ -21,8 +21,89 @@ pub struct GeocodeOptions {
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Projection {
+    Auto,
     LatLon,
     Utm { zone: Option<u8>, north: bool },
+    PolarStereographic,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum ResolvedProjection {
+    Utm {
+        zone: u8,
+        hemisphere: Hemisphere,
+        epsg: u16,
+    },
+    PolarStereographic {
+        hemisphere: Hemisphere,
+        standard_parallel: f64,
+        central_meridian: f64,
+        latitude_of_origin: f64,
+        false_easting: f64,
+        false_northing: f64,
+    },
+}
+
+impl ResolvedProjection {
+    fn project(&self, latitude: f64, longitude: f64) -> Result<(f64, f64)> {
+        match self {
+            Self::Utm {
+                zone,
+                hemisphere,
+                ..
+            } => lat_lon_to_utm(latitude, longitude, *zone, *hemisphere),
+            Self::PolarStereographic {
+                hemisphere,
+                standard_parallel,
+                central_meridian,
+                latitude_of_origin,
+                false_easting,
+                false_northing,
+            } => lat_lon_to_polar_stereographic(
+                latitude,
+                longitude,
+                *hemisphere,
+                *standard_parallel,
+                *central_meridian,
+                *latitude_of_origin,
+                *false_easting,
+                *false_northing,
+            ),
+        }
+    }
+
+    fn metadata_projection(&self) -> ProjectionMetadata {
+        match self {
+            Self::Utm {
+                zone,
+                hemisphere,
+                epsg,
+            } => ProjectionMetadata::Utm {
+                zone: *zone,
+                hemisphere: *hemisphere,
+                epsg: Some(*epsg),
+            },
+            Self::PolarStereographic {
+                hemisphere,
+                standard_parallel,
+                central_meridian,
+                latitude_of_origin,
+                false_easting,
+                false_northing,
+            } => ProjectionMetadata::PolarStereographic {
+                hemisphere: *hemisphere,
+                standard_parallel: OrderedF64::new(*standard_parallel),
+                central_meridian: OrderedF64::new(*central_meridian),
+                latitude_of_origin: OrderedF64::new(*latitude_of_origin),
+                false_easting: OrderedF64::new(*false_easting),
+                false_northing: OrderedF64::new(*false_northing),
+            },
+        }
+    }
+
+    fn is_utm(&self) -> bool {
+        matches!(self, Self::Utm { .. })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -80,40 +161,29 @@ pub fn geocode(options: &GeocodeOptions) -> Result<()> {
 
     let pixel_size = options.pixel_size.ok_or_else(|| {
         Error::InvalidArgument(
-            "--pixel-size is required for the current UTM geocoding milestone".to_string(),
+            "--pixel-size is required for the current geocoding milestone".to_string(),
         )
     })?;
 
-    let Projection::Utm {
-        zone: requested_zone,
-        ..
-    } = options.projection
-    else {
-        return Err(Error::InvalidArgument(
-            "The current geocoding milestone supports only -p utm".to_string(),
-        ));
-    };
-
-    let automatically_determined_zone = determine_zone(source_geolocation)?;
-    let zone = match requested_zone {
-        Some(zone) => {
-            if zone != automatically_determined_zone {
-                return Err(Error::InvalidArgument(format!(
-                    "Requested UTM zone {zone} is incompatible with source geolocation. \
-                     Automatically determined UTM zone is {automatically_determined_zone}."
-                )));
-            }
-
-            zone
-        }
-        None => automatically_determined_zone,
-    };
-
-    let hemisphere = infer_hemisphere(source_geolocation)?;
-    let epsg = utm_epsg(zone, hemisphere);
-    let projected_points = project_geolocation_points(source_geolocation, zone, hemisphere)?;
+    let resolved_projection = resolve_projection(&options.projection, source_geolocation)?;
+    let projected_points = project_geolocation_points(source_geolocation, &resolved_projection)?;
 
     if options.preserve_orientation {
+        if !resolved_projection.is_utm() {
+            return Err(Error::InvalidArgument(
+                "--preserve-orientation currently supports only UTM georeferencing".to_string(),
+            ));
+        }
+
+        let ResolvedProjection::Utm {
+            zone,
+            hemisphere,
+            epsg,
+        } = resolved_projection
+        else {
+            unreachable!("preserve-orientation UTM check should have returned earlier");
+        };
+
         return geocode_preserve_orientation(
             options,
             input_metadata,
@@ -146,11 +216,7 @@ pub fn geocode(options: &GeocodeOptions) -> Result<()> {
     output_metadata.general.x_pixel_size = pixel_size;
     output_metadata.general.y_pixel_size = pixel_size;
     output_metadata.georeferencing = Some(GeoreferencingMetadata {
-        projection: ProjectionMetadata::Utm {
-            zone,
-            hemisphere,
-            epsg: Some(epsg),
-        },
+        projection: resolved_projection.metadata_projection(),
         pixel_size_x: pixel_size,
         pixel_size_y: pixel_size,
         origin_x: bounds.min_x,
@@ -210,11 +276,13 @@ fn validate_options(options: &GeocodeOptions) -> Result<()> {
     }
 
     match &options.projection {
+        Projection::Auto => {}
         Projection::LatLon => {
             return Err(Error::InvalidArgument(
-                "The current geocoding milestone supports only -p utm".to_string(),
+                "The current geocoding milestone supports -p auto, -p utm, and -p polar-stereographic".to_string(),
             ));
         }
+        Projection::PolarStereographic => {}
         Projection::Utm {
             zone: Some(zone), ..
         } => {
@@ -550,8 +618,7 @@ fn affine_from_projected_grid(points: &[ProjectedPoint]) -> Result<AffineTransfo
 
 fn project_geolocation_points(
     source_geolocation: &SourceGeolocationMetadata,
-    zone: u8,
-    hemisphere: Hemisphere,
+    projection: &ResolvedProjection,
 ) -> Result<Vec<ProjectedPoint>> {
     if source_geolocation.points.is_empty() {
         return Err(Error::InvalidInput(
@@ -562,16 +629,15 @@ fn project_geolocation_points(
     source_geolocation
         .points
         .iter()
-        .map(|point| project_geolocation_point(point, zone, hemisphere))
+        .map(|point| project_geolocation_point(point, projection))
         .collect()
 }
 
 fn project_geolocation_point(
     point: &GeolocationGridPoint,
-    zone: u8,
-    hemisphere: Hemisphere,
+    projection: &ResolvedProjection,
 ) -> Result<ProjectedPoint> {
-    let (x, y) = lat_lon_to_utm(point.latitude, point.longitude, zone, hemisphere)?;
+    let (x, y) = projection.project(point.latitude, point.longitude)?;
 
     Ok(ProjectedPoint {
         source_line: point.line as f64,
@@ -984,6 +1050,149 @@ fn sample_nearest(
     Some(input[y as usize * input_width + x as usize])
 }
 
+const AUTO_POLAR_THRESHOLD_LATITUDE: f64 = 70.0;
+const UTM_MIN_LATITUDE: f64 = -80.0;
+const UTM_MAX_LATITUDE: f64 = 84.0;
+
+#[derive(Debug, Clone, Copy)]
+struct SourceGeolocationSummary {
+    center_latitude: f64,
+    center_longitude: f64,
+    min_latitude: f64,
+    max_latitude: f64,
+}
+
+fn resolve_projection(
+    requested_projection: &Projection,
+    source_geolocation: &SourceGeolocationMetadata,
+) -> Result<ResolvedProjection> {
+    let summary = source_geolocation_summary(source_geolocation)?;
+
+    match requested_projection {
+        Projection::Auto => {
+            if summary.min_latitude < UTM_MIN_LATITUDE
+                || summary.max_latitude > UTM_MAX_LATITUDE
+                || summary.center_latitude.abs() >= AUTO_POLAR_THRESHOLD_LATITUDE
+            {
+                Ok(default_polar_stereographic_projection(summary))
+            } else {
+                resolve_utm_projection(None, source_geolocation, summary)
+            }
+        }
+        Projection::Utm { zone, .. } => {
+            if summary.min_latitude < UTM_MIN_LATITUDE || summary.max_latitude > UTM_MAX_LATITUDE {
+                return Err(Error::InvalidInput(format!(
+                    "Cannot geocode the full source geolocation grid to UTM. \
+                     Source latitude range is {}..{}, but UTM is conventionally valid only from {}° to {}°. \
+                     Use -p auto or -p polar-stereographic for this scene.",
+                    summary.min_latitude,
+                    summary.max_latitude,
+                    UTM_MIN_LATITUDE,
+                    UTM_MAX_LATITUDE
+                )));
+            }
+
+            resolve_utm_projection(*zone, source_geolocation, summary)
+        }
+        Projection::PolarStereographic => Ok(default_polar_stereographic_projection(summary)),
+        Projection::LatLon => Err(Error::InvalidArgument(
+            "The current geocoding milestone does not support -p latlon".to_string(),
+        )),
+    }
+}
+
+fn resolve_utm_projection(
+    requested_zone: Option<u8>,
+    source_geolocation: &SourceGeolocationMetadata,
+    _summary: SourceGeolocationSummary,
+) -> Result<ResolvedProjection> {
+    let automatically_determined_zone = determine_zone(source_geolocation)?;
+    let zone = match requested_zone {
+        Some(zone) => {
+            if zone != automatically_determined_zone {
+                return Err(Error::InvalidArgument(format!(
+                    "Requested UTM zone {zone} is incompatible with source geolocation. \
+                     Automatically determined UTM zone is {automatically_determined_zone}."
+                )));
+            }
+
+            zone
+        }
+        None => automatically_determined_zone,
+    };
+
+    let hemisphere = infer_hemisphere(source_geolocation)?;
+    let epsg = utm_epsg(zone, hemisphere);
+
+    Ok(ResolvedProjection::Utm {
+        zone,
+        hemisphere,
+        epsg,
+    })
+}
+
+fn default_polar_stereographic_projection(
+    summary: SourceGeolocationSummary,
+) -> ResolvedProjection {
+    let hemisphere = if summary.center_latitude >= 0.0 {
+        Hemisphere::North
+    } else {
+        Hemisphere::South
+    };
+
+    let standard_parallel = match hemisphere {
+        Hemisphere::North => 70.0,
+        Hemisphere::South => -70.0,
+    };
+
+    let latitude_of_origin = match hemisphere {
+        Hemisphere::North => 90.0,
+        Hemisphere::South => -90.0,
+    };
+
+    ResolvedProjection::PolarStereographic {
+        hemisphere,
+        standard_parallel,
+        central_meridian: summary.center_longitude,
+        latitude_of_origin,
+        false_easting: 0.0,
+        false_northing: 0.0,
+    }
+}
+
+fn source_geolocation_summary(
+    source_geolocation: &SourceGeolocationMetadata,
+) -> Result<SourceGeolocationSummary> {
+    let (center_latitude, center_longitude) = source_geolocation_center_lat_lon(source_geolocation)?;
+
+    let mut min_latitude = f64::INFINITY;
+    let mut max_latitude = f64::NEG_INFINITY;
+    let mut count = 0_usize;
+
+    for point in &source_geolocation.points {
+        if !point.latitude.is_finite() || !(-90.0..=90.0).contains(&point.latitude) {
+            continue;
+        }
+
+        min_latitude = min_latitude.min(point.latitude);
+        max_latitude = max_latitude.max(point.latitude);
+        count += 1;
+    }
+
+    if count == 0 {
+        return Err(Error::InvalidInput(
+            "Cannot summarize source geolocation because it contains no valid latitudes".to_string(),
+        ));
+    }
+
+    Ok(SourceGeolocationSummary {
+        center_latitude,
+        center_longitude,
+        min_latitude,
+        max_latitude,
+    })
+}
+
 fn determine_zone(source_geolocation: &SourceGeolocationMetadata) -> Result<u8> {
     let (center_latitude, center_longitude) = source_geolocation_center_lat_lon(source_geolocation)?;
 
@@ -1121,6 +1330,108 @@ fn normalize_longitude_delta_radians(delta: f64) -> f64 {
     let pi = std::f64::consts::PI;
 
     (delta + pi).rem_euclid(two_pi) - pi
+}
+
+fn lat_lon_to_polar_stereographic(
+    latitude_degrees: f64,
+    longitude_degrees: f64,
+    hemisphere: Hemisphere,
+    standard_parallel_degrees: f64,
+    central_meridian_degrees: f64,
+    latitude_of_origin_degrees: f64,
+    false_easting: f64,
+    false_northing: f64,
+) -> Result<(f64, f64)> {
+    if !latitude_degrees.is_finite()
+        || !longitude_degrees.is_finite()
+        || !standard_parallel_degrees.is_finite()
+        || !central_meridian_degrees.is_finite()
+        || !latitude_of_origin_degrees.is_finite()
+        || !false_easting.is_finite()
+        || !false_northing.is_finite()
+        || !(-90.0..=90.0).contains(&latitude_degrees)
+        || !(-180.0..=180.0).contains(&longitude_degrees)
+    {
+        return Err(Error::InvalidInput(format!(
+            "Cannot project invalid latitude/longitude to polar stereographic: \
+             latitude={latitude_degrees}, longitude={longitude_degrees}, \
+             standard_parallel={standard_parallel_degrees}, central_meridian={central_meridian_degrees}"
+        )));
+    }
+
+    match hemisphere {
+        Hemisphere::North => {
+            if standard_parallel_degrees <= 0.0 || latitude_of_origin_degrees <= 0.0 {
+                return Err(Error::InvalidInput(
+                    "Northern polar stereographic requires positive standard_parallel and latitude_of_origin"
+                        .to_string(),
+                ));
+            }
+        }
+        Hemisphere::South => {
+            if standard_parallel_degrees >= 0.0 || latitude_of_origin_degrees >= 0.0 {
+                return Err(Error::InvalidInput(
+                    "Southern polar stereographic requires negative standard_parallel and latitude_of_origin"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    // WGS84 ellipsoid constants.
+    let semi_major_axis = 6378137.0_f64;
+    let flattening = 1.0_f64 / 298.257223563_f64;
+    let eccentricity_squared = flattening * (2.0 - flattening);
+    let eccentricity = eccentricity_squared.sqrt();
+
+    // The formulas below use positive latitudes measured from the selected pole.
+    // For southern hemisphere data, mirror latitude and standard parallel into
+    // northern-style coordinates, then mirror the final y axis back.
+    let sign = match hemisphere {
+        Hemisphere::North => 1.0,
+        Hemisphere::South => -1.0,
+    };
+
+    let latitude = (sign * latitude_degrees).to_radians();
+    let standard_parallel = (sign * standard_parallel_degrees).to_radians();
+    let longitude = longitude_degrees.to_radians();
+    let central_meridian = central_meridian_degrees.to_radians();
+    let longitude_delta = normalize_longitude_delta_radians(longitude - central_meridian);
+
+    let t = polar_stereographic_t(latitude, eccentricity);
+    let t_standard_parallel = polar_stereographic_t(standard_parallel, eccentricity);
+
+    let sin_standard_parallel = standard_parallel.sin();
+    let m_standard_parallel = standard_parallel.cos()
+        / (1.0 - eccentricity_squared * sin_standard_parallel * sin_standard_parallel).sqrt();
+
+    if t_standard_parallel == 0.0 {
+        return Err(Error::InvalidInput(
+            "Polar stereographic standard parallel produced a degenerate projection".to_string(),
+        ));
+    }
+
+    let rho = semi_major_axis * m_standard_parallel * t / t_standard_parallel;
+
+    let x = false_easting + rho * longitude_delta.sin();
+    let y_from_north_pole = -rho * longitude_delta.cos();
+    let y = false_northing + sign * y_from_north_pole;
+
+    if !x.is_finite() || !y.is_finite() {
+        return Err(Error::InvalidInput(format!(
+            "Polar stereographic projection produced invalid coordinates: x={x}, y={y}"
+        )));
+    }
+
+    Ok((x, y))
+}
+
+fn polar_stereographic_t(latitude: f64, eccentricity: f64) -> f64 {
+    let sin_latitude = latitude.sin();
+
+    (std::f64::consts::FRAC_PI_4 - latitude / 2.0).tan()
+        / ((1.0 - eccentricity * sin_latitude) / (1.0 + eccentricity * sin_latitude))
+            .powf(eccentricity / 2.0)
 }
 
 fn lat_lon_to_utm(

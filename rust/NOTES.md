@@ -629,46 +629,35 @@ A later milestone can:
 
 Do not implement incidence angle bands before validation of the current georeferencing and browse workflow unless production needs change.
 
-## Planned: polar stereographic geocoding
+## Planned / in progress: automatic polar stereographic geocoding
 
-The science team has requested polar stereographic support for high-latitude
-Sentinel browse generation.
+The production-facing geocode path should use automatic projection selection:
+``` 
+    asf_geocode -p auto --pixel-size 250 resampled geocoded
+```
 
-Do not implement this as a legacy failure-retry cascade. The Rust workflow
-should choose projections explicitly and deterministically rather than trying
-UTM first and switching projections only after a failure.
+`-p auto` should choose the projection before geocoding, not by retrying after
+a geocode failure.
 
-Planned behavior:
+Initial automatic policy:
 
-- `asf_geocode -p utm`
-  - force UTM geocoding
-  - determine the UTM zone from Sentinel source geolocation unless a compatible
-    zone is explicitly supplied
-  - fail clearly when the scene is outside the supported UTM domain
+- inspect valid Sentinel source geolocation grid latitudes
+- choose polar stereographic if any valid geolocation point is outside the
+  conventional UTM latitude domain:
+  - below 80°S
+  - above 84°N
+- otherwise choose polar stereographic if the scene center latitude is beyond
+  the browse-production high-latitude threshold, initially ±70°
+- otherwise choose UTM
 
-- `asf_geocode -p polar-stereographic`
-  - force polar stereographic geocoding
-  - infer hemisphere from Sentinel source geolocation
-  - use a narrow WGS84 polar stereographic implementation suitable for Sentinel
-    browse generation
+This keeps the useful part of the legacy center-point behavior while avoiding
+UTM output for scenes where only part of the image exceeds the UTM domain.
 
-- `asf_geocode -p auto`
-  - choose UTM or polar stereographic from source geolocation before geocoding
-  - do not use geocode failure as the projection-selection trigger
-  - initial policy should use polar stereographic for high-latitude scenes and
-    UTM otherwise
+`-p utm` remains an explicit UTM request and should fail clearly if the source
+geolocation latitude range is not fully within the UTM domain.
 
-The exact automatic latitude threshold should be treated as a browse-production
-policy decision. A practical first default is ±70° because it matches the
-historical high-latitude behavior, but this should be documented as a policy
-threshold rather than a mathematical UTM validity limit. UTM itself is
-conventionally valid approximately from 80°S to 84°N.
+`-p polar-stereographic` remains an explicit polar stereographic request.
 
-Prefer a first-class Rust projection implementation over parsing legacy
-MapReady `.proj` files. Legacy `.proj` file compatibility is not required for
-the Rust-only Sentinel browse goal.
-
-The old legacy behavior of passing a resampled raster forward without
-geocoding should remain out of scope unless a specific production requirement
-appears. In the current Rust workflow, downstream GeoTIFF export expects
-projected georeferencing metadata.
+Do not implement the legacy geocode failure retry cascade. Do not pass a
+resampled ungeocoded raster forward silently. The Rust workflow should write
+projected georeferencing metadata before GeoTIFF export.
